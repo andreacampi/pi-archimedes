@@ -665,6 +665,12 @@ describe("withStderr", () => {
 		expect(withStderr("", "boom\n")).toBe("[stderr]\nboom");
 		expect(withStderr("out\n", "boom\n")).toBe("out\n[stderr]\nboom");
 	});
+
+	it("removes trailing newlines with a single backward scan", () => {
+		const stdout = `${"\n".repeat(32_000)}tail`;
+		expect(withStderr(stdout, "boom\n")).toBe(`${"\n".repeat(32_000)}tail\n[stderr]\nboom`);
+		expect(withStderr("out\n\n\n", "boom\n")).toBe("out\n[stderr]\nboom");
+	});
 });
 
 describe("buildSudoArgv", () => {
@@ -720,6 +726,20 @@ describe("buildSudoArgv", () => {
 			expect(credentialCache.get()).toBeNull(); // cache cleared
 			// and the cached (now-bad) password was never retained for retry
 			expect(spies.customCalls).toHaveLength(0);
+		});
+
+		it("clears a rejected cached password when sudo reports it without the prompt", async () => {
+			const { spawner } = makeFakeSpawner({ stderr: "sudo: 1 incorrect password attempt\n", code: 1 });
+			const { authProbe, passwordProbe, calls } = probeSpy(true);
+			const tool = createSudoExecTool({ spawner, authProbe, passwordProbe });
+			credentialCache.set("badpw", 60_000);
+
+			const result = await run(tool, tuiCtxWithSpies(true, spiesNoPrompt()), { command: "reboot", reason: "retry service" });
+
+			expect(result.isError).toBe(true);
+			expect((result.content[0] as { text: string }).text).toMatch(/authentication failed \(incorrect password\)/i);
+			expect(credentialCache.get()).toBeNull();
+			expect(calls()).toBe(0);
 		});
 
 		it("writes the password plus newline to sudo stdin (never argv)", async () => {
@@ -1292,6 +1312,33 @@ describe("buildSudoArgv", () => {
 			return spawner;
 		}
 
+		it("does not change a replacement credential when an old probe finishes late", async () => {
+			store.settings["archimedes.sudo"] = { confirmWhenCached: false };
+			const { spawner } = makeFakeSpawner({ stderr: "command failed\n", code: 1 });
+			let finishProbe: ((valid: boolean) => void) | undefined;
+			const tool = createSudoExecTool({
+				spawner,
+				authProbe: () => new Promise<boolean>((resolve) => {
+					finishProbe = resolve;
+				}),
+				passwordProbe: () => Promise.resolve(false),
+			});
+			credentialCache.set("oldpw", 60_000);
+			credentialCache.bumpFailStreak();
+			const ctx = tuiCtxWithSpies(true, spiesNoPrompt());
+
+			const pending = run(tool, ctx, { command: "false", reason: "old credential" });
+			while (!finishProbe) await new Promise((resolve) => setTimeout(resolve, 0));
+			credentialCache.set("newpw", 60_000);
+			finishProbe?.(false);
+			const result = await pending;
+
+			expect(result.isError).toBe(true);
+			expect(credentialCache.get()?.password).toBe("newpw");
+			expect(credentialCache.get()?.failStreak).toBe(0);
+			expect((result.content[0] as { text: string }).text).not.toMatch(/one more attempt/i);
+		});
+
 		it("keeps the cache on the FIRST ambiguous failure with a non-terminal probe (strike 1 of two) — with the one-more-attempt warning", async () => {
 			const { authProbe, passwordProbe, calls } = probeSpy(false);
 			const tool = createSudoExecTool({ spawner: ambiguousRunSpawner(), authProbe, passwordProbe });
@@ -1628,6 +1675,22 @@ describe("buildSudoArgv", () => {
 			expect(result.isError).toBe(true);
 			expect((result.details as { error?: string }).error).toMatch(/timed out after 10ms/i);
 			expect(killSpy).toHaveBeenLastCalledWith(-4242, "SIGKILL");
+		}, 10_000);
+
+		it("reports an unconfirmed termination when the timeout exit fallback settles without an exit event", async () => {
+			const { spawner } = makeFakeSpawner({ stderr: "starting\n", code: null, exitOn: "kill" });
+			vi.spyOn(process, "kill").mockImplementation(() => true);
+			const tool = createSudoExecTool({ spawner });
+			credentialCache.set("pw", 60_000);
+
+			const result = await run(tool, tuiCtxWithSpies(true, spiesNoPrompt()), { command: "sleep", reason: "test", timeoutMs: 10 });
+
+			expect(result.isError).toBe(true);
+			const details = result.details as { exitCode: number; error?: string };
+			expect(details.exitCode).toBe(124);
+			expect(details.error).toMatch(/termination was not confirmed; verify before retrying/i);
+			expect((result.content[0] as { text: string }).text).toContain("termination was not confirmed; verify before retrying");
+			expect((result.content[0] as { text: string }).text).not.toContain("command was killed");
 		}, 10_000);
 
 		it("abort kill hits the whole process group first (-pid SIGKILL)", async () => {
